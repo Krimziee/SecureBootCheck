@@ -176,8 +176,6 @@ function Get-FirmwareType {
             switch ($firmware) { 1 { return 'Legacy' } 2 { return 'UEFI' } }
         }
     } catch { }
-    # Fallback: Windows also sets this variable at boot
-    if ($env:firmware_type) { return $env:firmware_type }
     'Unknown'
 }
 
@@ -402,7 +400,8 @@ function Test-System {
     $cs   = Get-CimInstance Win32_ComputerSystem
     $bios = Get-CimInstance Win32_BIOS
     $os   = Get-CimInstance Win32_OperatingSystem
-    $cpu  = Get-CimInstance Win32_Processor | Select-Object -First 1
+    # Only the two fields used: a full Win32_Processor query takes about a second
+    $cpu  = Get-CimInstance -Query 'SELECT Name, Manufacturer FROM Win32_Processor' | Select-Object -First 1
     $board = Get-CimInstance Win32_BaseBoard
     Write-Item 'Model' ("$($cs.Manufacturer) $($cs.Model)".Trim())
     if ($board.Manufacturer -and "$($cs.Manufacturer)" -notmatch [regex]::Escape("$($board.Manufacturer)".Split(' ')[0])) {
@@ -499,8 +498,14 @@ function Test-BootDisk {
     param([string]$Firmware)
     Write-Section 'Windows disk'
     try {
-        $partition = Get-Partition -DriveLetter $env:SystemDrive[0] -ErrorAction Stop
-        $disk = Get-Disk -Number $partition.DiskNumber -ErrorAction Stop
+        # Straight from Windows' storage classes: Get-Partition / Get-Disk load the Storage module,
+        # which takes about 0.8 s and 30 MB of memory for these three values
+        $ns = 'root\Microsoft\Windows\Storage'
+        $partition = Get-CimInstance -Namespace $ns -ClassName MSFT_Partition -Filter "DriveLetter='$($env:SystemDrive[0])'" -ErrorAction Stop | Select-Object -First 1
+        $raw = Get-CimInstance -Namespace $ns -ClassName MSFT_Disk -Filter "Number=$($partition.DiskNumber)" -ErrorAction Stop
+        if (-not $raw) { throw 'disk not found' }
+        $style = switch ([int]$raw.PartitionStyle) { 1 { 'MBR' } 2 { 'GPT' } default { 'RAW' } }
+        $disk = [pscustomobject]@{ Number = $raw.Number; FriendlyName = $raw.FriendlyName; PartitionStyle = $style }
     } catch {
         Write-Item 'Partition style' 'could not be read' 'Warn'
         return
@@ -790,7 +795,16 @@ function Test-Tpm {
     Write-Item 'TPM version' $(if ($spec) { $spec } else { 'unknown' }) $specStatus
     if ($tpm.ManufacturerIdTxt) { Write-Item 'TPM maker' ("$($tpm.ManufacturerIdTxt) $($tpm.ManufacturerVersion)".Trim()) }
 
-    if ($spec -and $spec -ne '2.0') {
+    # Without the version a TPM 1.2 could pass as ready, so don't call it ready
+    if (-not $spec) {
+        Add-Problem -Area ReadError 'The TPM version could not be read, so this check cannot tell whether it is TPM 2.0.' @(
+            'Press Win+R, run tpm.msc and look at "Specification Version" - it must say 2.0.',
+            'Or close this window, start "Check Secure Boot.cmd" again and click "Yes" on the admin prompt.'
+        )
+        return $false
+    }
+
+    if ($spec -ne '2.0') {
         Add-Problem -Area Tpm "This PC has an older TPM $spec. Games that require a TPM need version 2.0." @(
             "If your BIOS offers $chipName, switch to it: look for `"TPM Device Selection`" and choose Firmware TPM / PTT / fTPM instead of Discrete TPM.",
             'Some Dell, HP and Lenovo PCs can update their TPM from 1.2 to 2.0 with a tool from the PC maker - check the support page for your model.'
@@ -836,7 +850,8 @@ function Test-Tpm {
 function Get-BitLockerState {
     <#
         Reads BitLocker / Device Encryption for the Windows drive. Returns
-        $null if the drive isn't encrypted or the state can't be read.
+        Encrypted = $false if it isn't encrypted, and Unreadable = $true if
+        the state can't be read (never taken for "not encrypted").
         Device Encryption is often switched on automatically on Windows Home
         when you sign in with a Microsoft account, so many players don't know they have it.
     #>
@@ -855,7 +870,8 @@ function Get-BitLockerState {
     try {
         $v = Get-CimInstance -Namespace 'root\cimv2\security\microsoftvolumeencryption' -ClassName Win32_EncryptableVolume `
             -Filter "DriveLetter='$env:SystemDrive'" -ErrorAction Stop
-        if (-not $v) { return $null }
+        # No encryptable volume for this drive: nothing to encrypt
+        if (-not $v) { return [pscustomobject]@{ Encrypted = $false } }
         $keys = Invoke-CimMethod -InputObject $v -MethodName GetKeyProtectors -Arguments @{ KeyProtectorType = [uint32]3 } -ErrorAction Stop
         $pct  = Invoke-CimMethod -InputObject $v -MethodName GetConversionStatus -ErrorAction Stop
         return [pscustomobject]@{
@@ -865,7 +881,7 @@ function Get-BitLockerState {
             HasRecovery = @($keys.VolumeKeyProtectorID).Count -gt 0
         }
     } catch { }
-    $null
+    [pscustomobject]@{ Unreadable = $true }
 }
 
 function Test-BitLocker {
@@ -873,7 +889,11 @@ function Test-BitLocker {
     Write-Section 'Drive encryption (BitLocker)'
     $state = Get-BitLockerState
     $script:BitLocker = $state
-    if (-not $state -or -not $state.Encrypted) {
+    if ($state.Unreadable) {
+        Write-Item "Drive $env:SystemDrive" 'could not be read - treat it as encrypted' 'Warn'
+        return
+    }
+    if (-not $state.Encrypted) {
         Write-Item "Drive $env:SystemDrive" 'not encrypted' 'Ok'
         return
     }
@@ -897,10 +917,18 @@ function Get-DataSafety {
     #>
     $bl = $script:BitLocker
     $blActive = $bl -and $bl.Encrypted
-    if (-not ($blActive -or $script:NeedsConversion)) { return }
+    $blUnknown = $bl -and $bl.Unreadable
+    if (-not ($blActive -or $blUnknown -or $script:NeedsConversion)) { return }
 
     $drive = $env:SystemDrive
     $line = { param($Kind, $Text, $Tone = 'Normal') [pscustomobject]@{ Kind = $Kind; Text = $Text; Tone = $Tone } }
+
+    if ($blUnknown) {
+        & $line 'Heading' "This check could not read whether your Windows drive ($drive) is encrypted." 'Warn'
+        & $line 'Text' 'If it is (BitLocker / Device Encryption is often on by itself on Windows Home), changing Secure Boot, CSM, boot mode, TPM settings or the disk layout makes Windows ask for the 48-digit recovery key at the next start. Without that key, everything on the drive is lost for good.'
+        & $line 'Bullet' "Check in an admin PowerShell:  manage-bde -status $drive"
+        & $line 'Bullet' "If it says encrypted, show and write down the recovery key:  manage-bde -protectors -get $drive"
+    }
 
     if ($blActive) {
         & $line 'Heading' "Your Windows drive ($drive) is encrypted with BitLocker / Device Encryption." 'Warn'
@@ -1036,6 +1064,13 @@ Write-Item 'TPM 2.0' $(if ($result.TpmOk) { 'ready' } else { 'not ready' }) $(if
 Write-Host ''
 if ($result.SecureBootOn -and $result.TpmOk -and -not $result.Problems.Count) {
     Write-Host '  Secure Boot and TPM 2.0 are set up properly - games that require them should run.' -ForegroundColor Green
+    # Notes can still suggest a BIOS update, which also triggers the BitLocker recovery screen
+    if ($result.Warnings.Count -and $result.DataSafety.Count) {
+        Write-Host ''
+        Write-Host '  BEFORE YOU CHANGE ANYTHING - protect your files' -ForegroundColor Yellow
+        Write-Host '  ----------------------------------------------' -ForegroundColor Yellow
+        Write-Advice $result.DataSafety
+    }
 } else {
     $count = $result.Problems.Count
     Write-Host "  $count thing$(if ($count -ne 1) { 's' }) to fix before games that require Secure Boot / TPM 2.0 will run." -ForegroundColor Red

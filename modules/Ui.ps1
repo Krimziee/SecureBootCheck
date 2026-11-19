@@ -278,7 +278,8 @@ function Show-Advice {
     $panel.Children.Clear()
     $count = $Result.Problems.Count
 
-    if ($count -and $Result.DataSafety.Count) {
+    # Notes can suggest a BIOS update too, so the file-safety advice shows for them as well
+    if (($count -or $Result.Warnings.Count) -and $Result.DataSafety.Count) {
         $card = New-Card -Background '#2A2716' -BorderBrush '#5A5122'
         $stack = New-Object System.Windows.Controls.StackPanel
         $head = New-Object System.Windows.Controls.StackPanel
@@ -417,25 +418,31 @@ function Start-SecureBootCheck {
     $script:Ui.FooterText.Text = ''
     Set-CheckBusy $true
 
-    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-    $iss.ExecutionPolicy = 'Bypass'
-    $runspace = [runspacefactory]::CreateRunspace($iss)
-    $runspace.Open()
-    $ps = [powershell]::Create()
-    $ps.Runspace = $runspace
-    [void]$ps.AddScript({
-        param($File)
-        $ErrorActionPreference = 'Continue'
-        . $File -LoadOnly
-        Invoke-SecureBootCheck
-    }.ToString()).AddArgument($s.ScriptFile)
-    $s.PowerShell = $ps
-    $s.Handle = $ps.BeginInvoke()
+    try {
+        $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        $iss.ExecutionPolicy = 'Bypass'
+        $runspace = [runspacefactory]::CreateRunspace($iss)
+        $runspace.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $runspace
+        [void]$ps.AddScript({
+            param($File)
+            $ErrorActionPreference = 'Continue'
+            . $File -LoadOnly
+            Invoke-SecureBootCheck
+        }.ToString()).AddArgument($s.ScriptFile)
+        $s.PowerShell = $ps
+        $s.Handle = $ps.BeginInvoke()
 
-    $s.Timer = New-Object System.Windows.Threading.DispatcherTimer
-    $s.Timer.Interval = [TimeSpan]::FromMilliseconds(120)
-    $s.Timer.Add_Tick({ Invoke-UiSafely { Receive-CheckResult } })
-    $s.Timer.Start()
+        $s.Timer = New-Object System.Windows.Threading.DispatcherTimer
+        $s.Timer.Interval = [TimeSpan]::FromMilliseconds(120)
+        $s.Timer.Add_Tick({ Invoke-UiSafely { Receive-CheckResult } })
+        $s.Timer.Start()
+    } catch {
+        # Couldn't start: put the button back so "Check again" works
+        Stop-SecureBootCheck
+        Show-CheckFailed $_.Exception.Message
+    }
 }
 
 function Receive-CheckResult {
@@ -464,8 +471,13 @@ function Stop-SecureBootCheck {
     $s = $script:SbState
     if ($s.Timer) { $s.Timer.Stop(); $s.Timer = $null }
     if ($s.PowerShell) {
-        try { if (-not $s.Handle.IsCompleted) { $s.PowerShell.Stop() } } catch { }
-        try { $s.PowerShell.Runspace.Dispose(); $s.PowerShell.Dispose() } catch { }
+        if ($s.Handle -and -not $s.Handle.IsCompleted) {
+            # Still checking: ask it to stop without waiting (Stop() would freeze the window until
+            # a running mbr2gpt finishes); the abandoned runspace ends with the process
+            try { [void]$s.PowerShell.BeginStop($null, $null) } catch { }
+        } else {
+            try { $s.PowerShell.Runspace.Dispose(); $s.PowerShell.Dispose() } catch { }
+        }
         $s.PowerShell = $null; $s.Handle = $null
     }
     Set-CheckBusy $false
