@@ -20,7 +20,7 @@
 #>
 param([switch]$NoPause, [switch]$Window, [switch]$LoadOnly)
 
-$script:Version = '1.0.3'
+$script:Version = '1.0.4'
 
 # ------------------------------------------------------------------
 #  Admin rights: the firmware variables can only be read as admin
@@ -504,7 +504,8 @@ function Test-BootDisk {
         $partition = Get-CimInstance -Namespace $ns -ClassName MSFT_Partition -Filter "DriveLetter='$($env:SystemDrive[0])'" -ErrorAction Stop | Select-Object -First 1
         $raw = Get-CimInstance -Namespace $ns -ClassName MSFT_Disk -Filter "Number=$($partition.DiskNumber)" -ErrorAction Stop
         if (-not $raw) { throw 'disk not found' }
-        $style = switch ([int]$raw.PartitionStyle) { 1 { 'MBR' } 2 { 'GPT' } default { 'RAW' } }
+        # The raw number: with the Storage module loaded, $raw.PartitionStyle is text ('GPT') instead
+        $style = switch ([int]$raw.CimInstanceProperties['PartitionStyle'].Value) { 1 { 'MBR' } 2 { 'GPT' } default { 'RAW' } }
         $disk = [pscustomobject]@{ Number = $raw.Number; FriendlyName = $raw.FriendlyName; PartitionStyle = $style }
     } catch {
         Write-Item 'Partition style' 'could not be read' 'Warn'
