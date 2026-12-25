@@ -20,7 +20,7 @@
 #>
 param([switch]$NoPause, [switch]$Window, [switch]$LoadOnly)
 
-$script:Version = '1.0.4'
+$script:Version = '1.0.5'
 
 # ------------------------------------------------------------------
 #  Admin rights: the firmware variables can only be read as admin
@@ -879,7 +879,7 @@ function Get-BitLockerState {
             Encrypted   = $v.ConversionStatus -ne 0
             Protected   = $v.ProtectionStatus -eq 1
             Percent     = [int]$pct.EncryptionPercentage
-            HasRecovery = @($keys.VolumeKeyProtectorID).Count -gt 0
+            HasRecovery = @($keys.VolumeKeyProtectorID | Where-Object { $_ }).Count -gt 0   # @($null) counts as 1
         }
     } catch { }
     [pscustomobject]@{ Unreadable = $true }
